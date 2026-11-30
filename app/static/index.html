@@ -27,7 +27,8 @@
       <div class="capacity-bar" id="capacity-bar"></div>
       <div class="legend">
         <span><i class="swatch swatch-used"></i>运行占用</span>
-        <span><i class="swatch swatch-reserved"></i>抢占预留</span>
+        <span><i class="swatch swatch-preempt-reserved"></i>抢占预留</span>
+        <span><i class="swatch swatch-reserved"></i>调整预留</span>
         <span><i class="swatch swatch-free"></i>可用余量</span>
       </div>
     </section>
@@ -46,6 +47,24 @@
       <p class="hint">有余量直接落位；余量不足且仅靠更低优先级 Pod 退出即可腾足时，创建抢占并预留容量。</p>
     </section>
 
+    <section class="card" id="adjustment-card">
+      <h2>CPU 调整（加核 / 减核）</h2>
+      <form id="adjustment-form">
+        <label>选择运行中的 Pod
+          <select id="adjustment-pod-select" required></select>
+        </label>
+        <label>目标核数
+          <input type="number" id="adjustment-target" min="1" max="64" required />
+        </label>
+        <button type="submit" class="btn btn-primary">发起调整</button>
+      </form>
+      <p class="hint">
+        同一 Pod 一次只受理一笔调整；待退出名单上的 Pod 不能申请。加核先预留差额，
+        不挤占抢占预留；减核成功前仍按原核数占用。
+      </p>
+      <div id="adjustment-body"></div>
+    </section>
+
     <section class="card" id="preemption-card">
       <h2>抢占流程</h2>
       <div id="preemption-body"></div>
@@ -55,7 +74,7 @@
       <h2>节点上的 Pod</h2>
       <table>
         <thead>
-          <tr><th>Pod</th><th>CPU 请求</th><th>优先级</th><th>类型</th><th>状态</th></tr>
+          <tr><th>Pod</th><th>已生效核数</th><th>待调整核数</th><th>优先级</th><th>类型</th><th>状态</th></tr>
         </thead>
         <tbody id="pod-tbody"></tbody>
       </table>

@@ -8,3 +8,11 @@ class PodSubmit(BaseModel):
 
 class VictimAction(BaseModel):
     victim_pod_id: str = Field(..., min_length=1)
+
+
+class AdjustmentSubmit(BaseModel):
+    target_cpu: int = Field(..., gt=0, le=64, description="目标 CPU 核数（正整数）")
+
+
+class AdjustmentReport(BaseModel):
+    success: bool = Field(..., description="模拟上报调整结果：true 成功，false 失败")

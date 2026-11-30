@@ -11,6 +11,18 @@ const KIND_LABEL = {
   preemptor: "抢占方",
 };
 
+const ADJUSTMENT_STATUS_LABEL = {
+  pending: "待决",
+  succeeded: "已成功",
+  failed: "已失败",
+  cancelled: "已取消（抢占）",
+};
+
+const ADJUSTMENT_DIRECTION_LABEL = {
+  scale_up: "加核",
+  scale_down: "减核",
+};
+
 let currentState = null;
 
 async function api(path, options = {}) {
@@ -39,16 +51,18 @@ function render() {
 
   // ---- 节点概况 ----
   const n = s.node;
+  const available = n.free - n.reserved;
   document.getElementById("node-name").textContent = n.name;
   document.getElementById("node-numbers").textContent =
-    `容量 ${n.capacity} 核 · 占用 ${n.used} · 预留 ${n.reserved} · 余量 ${n.free - n.reserved}`;
+    `容量 ${n.capacity} 核 · 占用 ${n.used} · 抢占预留 ${n.preemption_reserved} · 调整预留 ${n.adjustment_reserved} · 余量 ${available}`;
 
   const bar = document.getElementById("capacity-bar");
   bar.innerHTML = "";
   const segments = [
     { label: `占用 ${n.used}`, value: n.used, cls: "seg-used" },
-    { label: `预留 ${n.reserved}`, value: n.reserved, cls: "seg-reserved" },
-    { label: `可用 ${n.free - n.reserved}`, value: n.free - n.reserved, cls: "seg-free" },
+    { label: `抢占预留 ${n.preemption_reserved}`, value: n.preemption_reserved, cls: "seg-preempt-reserved" },
+    { label: `调整预留 ${n.adjustment_reserved}`, value: n.adjustment_reserved, cls: "seg-reserved" },
+    { label: `可用 ${available}`, value: available, cls: "seg-free" },
   ];
   for (const seg of segments) {
     const div = document.createElement("div");
@@ -63,14 +77,20 @@ function render() {
   tbody.innerHTML = "";
   for (const pod of s.pods) {
     const tr = document.createElement("tr");
+    const pendingCell = pod.pending_adjustment_id
+      ? `<span class="badge badge-adjust">${pod.pending_adjustment_id}：待调整到 ${pod.pending_target_cpu} 核</span>`
+      : "—";
     tr.innerHTML = `
       <td>${pod.id}</td>
       <td>${pod.cpu_request} 核</td>
+      <td>${pendingCell}</td>
       <td>${pod.priority}</td>
       <td class="kind-${pod.kind}">${KIND_LABEL[pod.kind] || pod.kind}</td>
       <td><span class="badge badge-${pod.phase}">${PHASE_LABEL[pod.phase] || pod.phase}</span></td>`;
     tbody.appendChild(tr);
   }
+
+  renderAdjustments(s);
 
   // ---- 抢占流程 ----
   const body = document.getElementById("preemption-body");
@@ -136,6 +156,89 @@ async function refresh() {
   }
 }
 
+function renderAdjustments(s) {
+  // ---- 下拉框：只列运行中的 Pod ----
+  const select = document.getElementById("adjustment-pod-select");
+  const previous = select.value;
+  const eligible = s.pods.filter((p) => p.phase === "running");
+  select.innerHTML = "";
+  if (eligible.length === 0) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "（暂无运行中的 Pod）";
+    select.appendChild(opt);
+  } else {
+    for (const pod of eligible) {
+      const opt = document.createElement("option");
+      opt.value = pod.id;
+      const pending = pod.pending_adjustment_id ? `（有待决调整 ${pod.pending_adjustment_id}）` : "";
+      opt.textContent = `${pod.id}（已生效 ${pod.cpu_request} 核）${pending}`;
+      select.appendChild(opt);
+    }
+  }
+  if ([...select.options].some((o) => o.value === previous)) select.value = previous;
+
+  // ---- 调整单列表 ----
+  const body = document.getElementById("adjustment-body");
+  const adjustments = [...s.adjustments].reverse();
+  if (adjustments.length === 0) {
+    body.innerHTML = '<p class="empty">暂无调整单。选择一个运行中的 Pod 发起加核或减核。</p>';
+    return;
+  }
+  let html = '<ul class="adjustment-list">';
+  for (const adj of adjustments) {
+    const dirLabel = ADJUSTMENT_DIRECTION_LABEL[adj.direction] || adj.direction;
+    const statusLabel = ADJUSTMENT_STATUS_LABEL[adj.status] || adj.status;
+    const reserveNote =
+      adj.status === "pending" && adj.direction === "scale_up"
+        ? `，预留 ${adj.reserved_cpu} 核`
+        : "";
+    let actions = "";
+    if (adj.status === "pending") {
+      actions = `
+        <button class="btn btn-primary btn-sm" data-adj-report="${adj.id}" data-success="true">上报成功</button>
+        <button class="btn btn-danger btn-sm" data-adj-report="${adj.id}" data-success="false">上报失败</button>`;
+    } else {
+      actions = `<span class="badge badge-${adj.status === "succeeded" ? "running" : adj.status === "cancelled" ? "terminating" : "exited"}">${statusLabel}</span>`;
+    }
+    html += `
+      <li>
+        <div class="adj-meta">
+          <strong>${adj.id}</strong>：${adj.pod_id} ${dirLabel}
+          ${adj.original_cpu} → ${adj.target_cpu} 核${reserveNote}
+          <span class="tag tag-adj-${adj.status}">${statusLabel}</span>
+        </div>
+        <div class="adj-actions">${actions}</div>
+      </li>`;
+  }
+  html += "</ul>";
+  body.innerHTML = html;
+
+  body.querySelectorAll("button[data-adj-report]").forEach((btn) => {
+    btn.addEventListener("click", () =>
+      reportAdjustment(btn.dataset.adjReport, btn.dataset.success === "true")
+    );
+  });
+}
+
+async function reportAdjustment(adjustmentId, success) {
+  try {
+    const result = await api(`/api/adjustments/${adjustmentId}/report`, {
+      method: "POST",
+      body: JSON.stringify({ success }),
+    });
+    const adj = result.adjustment;
+    toast(
+      success
+        ? `${adj.id} 已上报成功：${adj.pod_id} 核数已生效为 ${adj.target_cpu}`
+        : `${adj.id} 已上报失败：${adj.pod_id} 沿用原 ${adj.original_cpu} 核，预留已归还`
+    );
+    await refresh();
+  } catch (err) {
+    toast(err.message, false);
+  }
+}
+
 async function victimAction(action, victimId) {
   if (!currentState?.preemption) return;
   const preemptorId = currentState.preemption.preemptor_pod_id;
@@ -187,6 +290,31 @@ document.getElementById("reset-btn").addEventListener("click", async () => {
   await api("/api/reset", { method: "POST" });
   toast("演练已重置为初始两个 Pod");
   refresh();
+});
+
+document.getElementById("adjustment-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const podId = document.getElementById("adjustment-pod-select").value;
+  const targetCpu = Number(document.getElementById("adjustment-target").value);
+  if (!podId) {
+    toast("当前没有可调整的运行中 Pod", false);
+    return;
+  }
+  try {
+    const result = await api(`/api/pods/${podId}/adjustments`, {
+      method: "POST",
+      body: JSON.stringify({ target_cpu: targetCpu }),
+    });
+    const adj = result.adjustment;
+    if (adj.direction === "scale_up") {
+      toast(`${adj.id} 已受理：${podId} 加核到 ${targetCpu} 核，差额已预留，等待上报结果`);
+    } else {
+      toast(`${adj.id} 已受理：${podId} 减核到 ${targetCpu} 核，成功前仍按原核数占用`);
+    }
+    await refresh();
+  } catch (err) {
+    toast(err.message, false);
+  }
 });
 
 refresh();

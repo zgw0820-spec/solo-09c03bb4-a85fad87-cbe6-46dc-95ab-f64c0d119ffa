@@ -344,3 +344,296 @@ def test_reset_restores_initial_state():
     assert data["node"]["used"] == 9
     assert {p["id"] for p in data["pods"]} == {"pod-a", "pod-b"}
     assert data["preemption"] is None
+
+
+# ---------- CPU 调整：受理与并发约束 ----------
+
+def submit_adjustment(pod_id, target_cpu, expected=201):
+    r = client.post(f"/api/pods/{pod_id}/adjustments", json={"target_cpu": target_cpu})
+    assert r.status_code == expected, r.text
+    return r.json()
+
+
+def report(adjustment_id, success):
+    r = client.post(f"/api/adjustments/{adjustment_id}/report", json={"success": success})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_scale_up_accepts_and_reserves_delta_without_changing_used():
+    # pod-b 3 核 → 4 核，差额 1 核；初始 free=1，可分配余量 1
+    body = submit_adjustment("pod-b", 4)
+    adj = body["adjustment"]
+    assert adj["id"] == "adj-1"
+    assert adj["direction"] == "scale_up"
+    assert adj["status"] == "pending"
+    assert adj["reserved_cpu"] == 1
+
+    state = get_state()
+    assert state["node"]["used"] == 9                  # 成功前仍按原核数占用
+    assert state["node"]["adjustment_reserved"] == 1
+    assert state["node"]["preemption_reserved"] == 0
+    assert state["node"]["reserved"] == 1
+    assert state["node"]["free"] - state["node"]["reserved"] == 0
+    pod_b = next(p for p in state["pods"] if p["id"] == "pod-b")
+    assert pod_b["cpu_request"] == 3                   # 已生效核数不变
+    assert pod_b["pending_target_cpu"] == 4            # 待调整核数可见
+    assert pod_b["pending_adjustment_id"] == "adj-1"
+
+
+def test_scale_down_keeps_original_occupancy_until_success():
+    body = submit_adjustment("pod-a", 4)              # 6 → 4
+    adj = body["adjustment"]
+    assert adj["direction"] == "scale_down"
+    assert adj["reserved_cpu"] == 0
+    state = get_state()
+    assert state["node"]["used"] == 9                 # 减核成功前仍占原 6 核
+    assert state["node"]["adjustment_reserved"] == 0  # 减核不预留
+
+
+def test_only_one_adjustment_per_pod_at_a_time():
+    submit_adjustment("pod-b", 4)
+    r = client.post("/api/pods/pod-b/adjustments", json={"target_cpu": 5})
+    assert r.status_code == 409
+    assert "一次只受理一笔调整" in r.json()["detail"]
+
+
+def test_adjustment_rejected_for_non_running_or_unknown_pod():
+    # 不存在的 Pod → 404
+    r = client.post("/api/pods/pod-x/adjustments", json={"target_cpu": 2})
+    assert r.status_code == 404
+
+    # 抢占受害者进入退出中后不能申请
+    create_preemption(4, 40)  # 受害者 pod-b
+    r = client.post("/api/pods/pod-b/adjustments", json={"target_cpu": 2})
+    assert r.status_code == 409
+    assert "待退出名单" in r.json()["detail"]
+
+
+def test_scale_up_cannot_squeeze_preemption_or_other_adjustment_reservation():
+    # pod-b 加核 3→4 预留 1 核后，可分配余量归零
+    submit_adjustment("pod-b", 4)
+    # pod-a 想加核 6→7（差 1 核）：无余量，拒绝
+    r = client.post("/api/pods/pod-a/adjustments", json={"target_cpu": 7})
+    assert r.status_code == 409
+    assert "加核" in r.json()["detail"]
+
+    # 新 Pod 落位同样要扣调整预留：1 核也放不下
+    r = client.post("/api/pods", json={"cpu_request": 1, "priority": 10})
+    assert r.status_code == 409
+
+
+def test_same_target_cpu_rejected_and_invalid_inputs_422():
+    r = client.post("/api/pods/pod-a/adjustments", json={"target_cpu": 6})
+    assert r.status_code == 409
+    assert client.post("/api/pods/pod-a/adjustments", json={"target_cpu": 0}).status_code == 422
+    assert client.post("/api/pods/pod-a/adjustments", json={"target_cpu": 65}).status_code == 422
+
+
+# ---------- 上报结果：成功 / 失败 ----------
+
+def test_scale_up_success_converts_reservation_into_usage():
+    adj = submit_adjustment("pod-b", 4)["adjustment"]
+    report(adj["id"], True)
+    state = get_state()
+    pod_b = next(p for p in state["pods"] if p["id"] == "pod-b")
+    assert pod_b["cpu_request"] == 4                   # 已生效核数更新
+    assert pod_b["pending_adjustment_id"] is None
+    assert state["node"]["used"] == 10                 # 6 + 4
+    assert state["node"]["adjustment_reserved"] == 0  # 预留转为占用
+    stored = next(a for a in state["adjustments"] if a["id"] == adj["id"])
+    assert stored["status"] == "succeeded"
+
+
+def test_scale_down_success_lowers_effective_cpu():
+    adj = submit_adjustment("pod-a", 4)["adjustment"]
+    report(adj["id"], True)
+    state = get_state()
+    pod_a = next(p for p in state["pods"] if p["id"] == "pod-a")
+    assert pod_a["cpu_request"] == 4
+    assert state["node"]["used"] == 7                  # 4 + 3
+    assert state["node"]["free"] == 3
+
+
+def test_scale_up_failure_keeps_original_and_returns_reservation():
+    adj = submit_adjustment("pod-b", 4)["adjustment"]
+    assert get_state()["node"]["adjustment_reserved"] == 1
+    report(adj["id"], False)
+    state = get_state()
+    pod_b = next(p for p in state["pods"] if p["id"] == "pod-b")
+    assert pod_b["cpu_request"] == 3                   # 沿用原核数
+    assert state["node"]["used"] == 9
+    assert state["node"]["adjustment_reserved"] == 0  # 预留归还
+    # 归还后 1 核新 Pod 可以落位
+    r = client.post("/api/pods", json={"cpu_request": 1, "priority": 10})
+    assert r.status_code == 201
+    assert r.json()["action"] == "placed"
+    stored = next(a for a in state["adjustments"] if a["id"] == adj["id"])
+    assert stored["status"] == "failed"
+
+
+def test_scale_down_failure_keeps_original_cpu():
+    adj = submit_adjustment("pod-a", 4)["adjustment"]
+    report(adj["id"], False)
+    state = get_state()
+    assert next(p for p in state["pods"] if p["id"] == "pod-a")["cpu_request"] == 6
+    assert state["node"]["used"] == 9
+
+
+def test_late_or_duplicate_reports_on_terminal_adjustment_have_no_effect():
+    adj = submit_adjustment("pod-b", 4)["adjustment"]
+    report(adj["id"], True)
+    used_after_success = get_state()["node"]["used"]
+
+    # 终态调整重报成功 / 迟报失败：一律 409，占用不变
+    r = client.post(f"/api/adjustments/{adj['id']}/report", json={"success": True})
+    assert r.status_code == 409
+    assert "终态" in r.json()["detail"]
+    r = client.post(f"/api/adjustments/{adj['id']}/report", json={"success": False})
+    assert r.status_code == 409
+    state = get_state()
+    assert state["node"]["used"] == used_after_success
+
+    # 终态不影响该 Pod 发起新的调整（此时 used=10，先减核腾出空间再加核）
+    down_adj = submit_adjustment("pod-b", 3)["adjustment"]
+    report(down_adj["id"], True)
+    assert next(p for p in get_state()["pods"] if p["id"] == "pod-b")["cpu_request"] == 3
+    new_adj = submit_adjustment("pod-b", 4)["adjustment"]  # 3 → 4，预留 1
+    assert new_adj["original_cpu"] == 3                    # 以上次生效值为基准
+    report(new_adj["id"], True)
+    assert next(p for p in get_state()["pods"] if p["id"] == "pod-b")["cpu_request"] == 4
+
+
+def test_unknown_adjustment_report_returns_404():
+    r = client.post("/api/adjustments/adj-999/report", json={"success": True})
+    assert r.status_code == 404
+
+
+# ---------- 调整与抢占的联动 ----------
+
+def test_new_pod_placement_deducts_adjustment_reservation():
+    # pod-a 减核 6→2（不预留），pod-b 加核 3→4（预留 1）
+    submit_adjustment("pod-a", 2)
+    submit_adjustment("pod-b", 4)
+    state = get_state()
+    # 物理 free=1，调整预留 1 → 可分配余量 0
+    assert state["node"]["free"] - state["node"]["reserved"] == 0
+    r = client.post("/api/pods", json={"cpu_request": 1, "priority": 10})
+    assert r.status_code == 409
+
+    # 减核成功后 free 增至 5，仍扣 1 预留 → 可分配 4
+    adj_a = next(a for a in get_state()["adjustments"] if a["pod_id"] == "pod-a")
+    report(adj_a["id"], True)
+    state = get_state()
+    assert state["node"]["free"] - state["node"]["reserved"] == 4
+    r = client.post("/api/pods", json={"cpu_request": 4, "priority": 10})
+    assert r.status_code == 201
+    assert r.json()["action"] == "placed"
+
+
+def test_preemption_counts_victim_adjustment_reservation_as_freed_capacity():
+    # 场景：pod-b 待决加核 3→4，预留 1 核。used=9, 抢占预留=0, 调整预留=1,
+    # 可分配余量 = free(1) - reserved(1) = 0。
+    submit_adjustment("pod-b", 4)
+    # 抢占方请求 5 核、优先级 40：缺口 5；仅低优先级候选 pod-b，
+    # 其“占用 3 + 将取消的加核预留 1”= 4 < 5 → 抢占不成立
+    r = client.post("/api/pods", json={"cpu_request": 5, "priority": 40})
+    assert r.status_code == 409
+    assert "抢占不成立" in r.json()["detail"]
+
+    # 请求 4 核：pod-b 可腾 4 >= 缺口 4 → 抢占成立
+    body = create_preemption(4, 40)
+    assert body["victim_ids"] == ["pod-b"]
+    state = get_state()
+    # 名单上的调整被取消，加核预留归还；抢占预留 4 生效
+    assert state["node"]["preemption_reserved"] == 4
+    assert state["node"]["adjustment_reserved"] == 0
+    cancelled = next(a for a in state["adjustments"] if a["pod_id"] == "pod-b")
+    assert cancelled["status"] == "cancelled"
+    # pod-b 退出前仍按已生效的 3 核占用
+    assert next(p for p in state["pods"] if p["id"] == "pod-b")["cpu_request"] == 3
+
+    # 已取消的调整收到迟报：不改变占用
+    r = client.post(f"/api/adjustments/{cancelled['id']}/report", json={"success": True})
+    assert r.status_code == 409
+    assert get_state()["node"]["used"] == 9
+
+
+def test_non_victim_adjustment_reservation_remains_effective_after_preemption():
+    # pod-a(6, 优先级50) 待决加核 6→7，预留 1 核；used=9, adj_reserved=1, 可分配=0
+    submit_adjustment("pod-a", 7)
+    # 优先级 40 的抢占方只能驱逐 pod-b(3, 优先级30)。
+    # 缺口 = 4 - 0 = 4；pod-b 可腾 3（无待决调整）< 4 → 不成立
+    r = client.post("/api/pods", json={"cpu_request": 4, "priority": 40})
+    assert r.status_code == 409
+
+    # 请求 3 核：缺口 3，pod-b 可腾 3 → 成立；pod-a 的调整不在名单，预留继续有效
+    body = create_preemption(3, 40)
+    assert body["victim_ids"] == ["pod-b"]
+    state = get_state()
+    assert state["node"]["adjustment_reserved"] == 1   # 名单外预留继续有效
+    assert state["node"]["preemption_reserved"] == 3
+    adj_a = next(a for a in state["adjustments"] if a["pod_id"] == "pod-a")
+    assert adj_a["status"] == "pending"
+
+    # pod-b 完成退出：used=6（pod-a），free=4；抢占方落位需 3，
+    # 落位后 used=9，加上 pod-a 待决预留 1，恰好到容量上限
+    preemptor_id = body["pod"]["id"]
+    confirm(preemptor_id, "pod-b")
+    complete(preemptor_id, "pod-b")
+    state = get_state()
+    assert state["preemption"] is None
+    assert state["node"]["adjustment_reserved"] == 1
+    # 预留仍占着容量：1 核的新 Pod 放不下
+    r = client.post("/api/pods", json={"cpu_request": 1, "priority": 5})
+    assert r.status_code == 409
+    # pod-a 加核上报成功：预留转占用，used=10
+    report(adj_a["id"], True)
+    state = get_state()
+    assert state["node"]["used"] == 10
+    assert state["node"]["adjustment_reserved"] == 0
+
+
+def test_pending_scale_down_on_victim_is_cancelled_but_occupies_until_exit():
+    # pod-b 待决减核 3→1：成功前仍占 3 核，无预留
+    adj = submit_adjustment("pod-b", 1)["adjustment"]
+    body = create_preemption(4, 40)  # 缺口 4，pod-b 可腾 3…… 不够
+    # 可分配余量 = 1（free）- 0 = 1，缺口 = 4-1 = 3；pod-b 占用 3 刚好
+    assert body["victim_ids"] == ["pod-b"]
+    state = get_state()
+    cancelled = next(a for a in state["adjustments"] if a["id"] == adj["id"])
+    assert cancelled["status"] == "cancelled"
+    assert next(p for p in state["pods"] if p["id"] == "pod-b")["cpu_request"] == 3
+    # 取消后迟报失败/成功均无效
+    assert client.post(f"/api/adjustments/{adj['id']}/report", json={"success": False}).status_code == 409
+
+
+def test_adjustment_during_preemption_allowed_for_non_victim_but_blocked_by_capacity():
+    body = create_preemption(4, 40)  # 受害者 pod-b；抢占预留 4，可分配余量 -3
+    # pod-a 不在名单，可以申请减核
+    adj = submit_adjustment("pod-a", 3)
+    assert adj["adjustment"]["direction"] == "scale_down"
+    # 但加核会被容量规则拒绝（不能挤占抢占预留）
+    r = client.post("/api/pods/pod-a/adjustments", json={"target_cpu": 7})
+    assert r.status_code == 409
+    # 受害者仍不能申请
+    r = client.post("/api/pods/pod-b/adjustments", json={"target_cpu": 2})
+    assert r.status_code == 409
+
+
+def test_successful_scale_down_frees_capacity_for_new_pod():
+    adj = submit_adjustment("pod-a", 4)["adjustment"]  # 6 → 4
+    report(adj["id"], True)
+    state = get_state()
+    assert state["node"]["free"] == 3                  # 10 - (4+3)
+    r = client.post("/api/pods", json={"cpu_request": 3, "priority": 10})
+    assert r.status_code == 201
+    assert r.json()["action"] == "placed"
+
+
+def test_reset_clears_adjustments():
+    submit_adjustment("pod-a", 4)
+    data = client.post("/api/reset").json()
+    assert data["adjustments"] == []
+    assert data["node"]["adjustment_reserved"] == 0
+    assert all(p["pending_adjustment_id"] is None for p in data["pods"])
