@@ -1,0 +1,7 @@
+services:
+  preempt-drill:
+    build: .
+    container_name: k8s-preempt-drill
+    ports:
+      - "8000:8000"
+    restart: unless-stopped

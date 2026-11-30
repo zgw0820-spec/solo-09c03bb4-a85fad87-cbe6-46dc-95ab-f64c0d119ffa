@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kubernetes 抢占演练</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>Kubernetes 抢占演练</h1>
+      <p class="subtitle">值班员模拟：新 Pod 提交、抢占预留、逐个确认退出与自动落位</p>
+    </div>
+    <button id="reset-btn" class="btn btn-ghost">重置演练</button>
+  </header>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <main class="grid">
+    <section class="card span-2">
+      <h2>节点概况</h2>
+      <div class="node-head">
+        <span id="node-name" class="node-name"></span>
+        <span id="node-numbers" class="node-numbers"></span>
+      </div>
+      <div class="capacity-bar" id="capacity-bar"></div>
+      <div class="legend">
+        <span><i class="swatch swatch-used"></i>运行占用</span>
+        <span><i class="swatch swatch-reserved"></i>抢占预留</span>
+        <span><i class="swatch swatch-free"></i>可用余量</span>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>提交新 Pod</h2>
+      <form id="submit-form">
+        <label>CPU 请求量（核）
+          <input type="number" id="cpu-input" min="1" max="64" value="4" required />
+        </label>
+        <label>优先级（数值越大越高）
+          <input type="number" id="priority-input" min="0" max="100" value="40" required />
+        </label>
+        <button type="submit" class="btn btn-primary">提交</button>
+      </form>
+      <p class="hint">有余量直接落位；余量不足且仅靠更低优先级 Pod 退出即可腾足时，创建抢占并预留容量。</p>
+    </section>
+
+    <section class="card" id="preemption-card">
+      <h2>抢占流程</h2>
+      <div id="preemption-body"></div>
+    </section>
+
+    <section class="card span-2">
+      <h2>节点上的 Pod</h2>
+      <table>
+        <thead>
+          <tr><th>Pod</th><th>CPU 请求</th><th>优先级</th><th>类型</th><th>状态</th></tr>
+        </thead>
+        <tbody id="pod-tbody"></tbody>
+      </table>
+    </section>
+
+    <section class="card span-2">
+      <h2>操作日志</h2>
+      <ul id="event-log" class="event-log"></ul>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
